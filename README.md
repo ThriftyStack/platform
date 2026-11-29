@@ -1,8 +1,10 @@
 # Platform GitOps
 
+This repository is Argo CD GitOps configuration for a platform Kubernetes cluster: Helm charts, Vault PKI, and a day-2 operator Makefile. It is public configuration for reading how the estate is described in Git. It is not a verified production deployment, and it does not mean a matching live cluster is running or available to operate.
+
 This repository is the **platform** Argo CD source: cluster profiles, staged infrastructure Applications, hub/spoke roots, and reviewed access projects.
 
-Workload Helm charts live in a separate repository: [`ThriftyStack/applications`](https://github.com/ThriftyStack/applications).
+Workload Helm charts live in a separate public repository: [`ThriftyStack/applications`](https://github.com/ThriftyStack/applications).
 
 | Repository | Owns |
 |------------|------|
@@ -24,10 +26,10 @@ Workload Helm charts live in a separate repository: [`ThriftyStack/applications`
 
 | Boundary | Where | Examples |
 |----------|-------|----------|
-| Day-0 (human / out of band) | Sibling [`bootstrap`](../bootstrap) `vault/` | `prepare.sh`, `vault operator init`, `bootstrap-auth.sh`, recovery shares |
+| Day-0 (human / out of band) | Sibling `bootstrap` repo (private) `vault/` | `prepare.sh`, `vault operator init`, `bootstrap-auth.sh`, recovery shares |
 | Day-2 (GitOps ceremony) | This repo `ops/` + `Makefile` | `make status`, `make promote-pr STAGE=...`, `pki-sign` / `pki-trust`, `verify-mesh` |
 
-Promotion never auto-merges, never force-pushes, and never calls Argo sync APIs. After a human merges the promote PR, Argo reconciles from `main`. Day-0 Vault bring-up remains documented in [`bootstrap/VAULT-PKI.md`](../bootstrap/VAULT-PKI.md).
+Promotion never auto-merges, never force-pushes, and never calls Argo sync APIs. After a human merges the promote PR, Argo reconciles from `main`. Day-0 Vault bring-up remains documented in the private sibling `bootstrap` repo (`VAULT-PKI.md`).
 
 ## Ceremony Makefile
 
@@ -70,7 +72,7 @@ python3 ops/fetch-dependencies.py /path/to/public-cache
 CHART_CACHE=/path/to/public-cache HELM=/path/to/helm make check
 ```
 
-Bootstrap installs Argo CD and the management root; see the sibling `bootstrap` checkout for cluster bring-up, Vault/PKI runbooks and recovery.
+Bootstrap installs Argo CD and the management root; cluster bring-up, Vault/PKI runbooks, and recovery live in a private sibling `bootstrap` repository (not public).
 
 ## Management metrics
 
