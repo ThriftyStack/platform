@@ -3,6 +3,9 @@
 # kubectl diff exit 1 means the live objects differ; that is reported, not failed.
 # kubectl apply is only invoked with --dry-run=server. The ci-dry-run admission
 # policy denies the same request when dryRun is not set.
+# --force-conflicts matches Argo CD v3.5.3, which sets ForceConflicts for every
+# server-side apply. Webhook caBundles and ProviderConfig headers stay owned by
+# their controllers; a dry-run without the flag reports those as conflicts.
 set -euo pipefail
 set +x
 
@@ -78,9 +81,9 @@ while IFS= read -r app || [ -n "${app}" ]; do
   fi
 
   set +e
-  timeout --foreground 90 kubectl diff --server-side --field-manager=argocd-controller --filename="$file" >"$work/diff.out" 2>"$work/diff.err"
+  timeout --foreground 90 kubectl diff --server-side --force-conflicts --field-manager=argocd-controller --filename="$file" >"$work/diff.out" 2>"$work/diff.err"
   diff_code=$?
-  timeout --foreground 90 kubectl apply --server-side --dry-run=server --field-manager=argocd-controller --filename="$file" >"$work/apply.out" 2>"$work/apply.err"
+  timeout --foreground 90 kubectl apply --server-side --dry-run=server --force-conflicts --field-manager=argocd-controller --filename="$file" >"$work/apply.out" 2>"$work/apply.err"
   apply_code=$?
   set -e
 

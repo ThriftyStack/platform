@@ -87,7 +87,7 @@ The second command must fail with `ci-dry-run-only`.
 
 ## What the job runs
 
-Same-repo pull requests render every management Application except `crossplane-authentik`, whose source is the crossplane repository. They then enroll WARP, probe `10.0.10.83:6443`, and dry-run each chart in sync-wave order. The field manager is `argocd-controller`, matching Argo, so a change to a field Argo owns is not reported as a conflict. Results go to the job summary. Each chart has a 90 second kubectl timeout. The job timeout is 10 minutes.
+Same-repo pull requests render every management Application except `crossplane-authentik`, whose source is the crossplane repository. They then enroll WARP, probe `10.0.10.83:6443`, and dry-run each chart in sync-wave order. The field manager is `argocd-controller`, and both commands pass `--force-conflicts`. Argo CD v3.5.3 sets that flag for every server-side apply, so webhook `caBundle` values and ProviderConfig headers that stay owned by their controllers do not fail the advisory run. Results go to the job summary. Each chart has a 90 second kubectl timeout. The job timeout is 10 minutes.
 
 ## Rollback
 

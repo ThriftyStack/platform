@@ -684,6 +684,7 @@ check(helm_sha && dry_text.include?(helm_sha), 'Dry-run pins the same Helm archi
 check(dry_text.include?('v1.36.5'), 'Dry-run kubectl matches the management kube version')
 runner = File.read("#{ROOT}/ops/mgmt-dry-run.sh")
 check(runner.include?('kubectl diff') && runner.include?('--server-side') && runner.include?('--dry-run=server'), 'Dry-run uses server-side diff and apply')
+check(runner.scan(/kubectl (?:diff|apply)[^\n]*--force-conflicts/).length == 2, 'Dry-run forces SSA conflicts the way Argo CD v3.5.3 server-side apply does')
 check(!runner.match?(/kubectl apply(?![^\n]*--dry-run=server)/), 'kubectl apply is always a dry-run')
 check(runner.include?('kind:[[:space:]]*Secret'), 'The dry-run runner refuses Secret documents')
 check(!runner.include?('kubectl delete') && !runner.include?('kubectl exec'), 'The dry-run runner has no delete or exec')
