@@ -59,6 +59,12 @@ Live gates need reachability to the private management API VIP (`operatorServer`
 
 Until the runner exists, use local `make promote-pr` (same scripts). Offline PR validation remains [`.github/workflows/validate.yaml`](.github/workflows/validate.yaml) on `ubuntu-24.04` and does not touch the cluster.
 
+## Advisory management dry-run
+
+[`.github/workflows/mgmt-dry-run.yml`](.github/workflows/mgmt-dry-run.yml) renders the management charts, joins WARP with the existing `gha-warp` token, and runs `kubectl diff --server-side` plus `kubectl apply --server-side --dry-run=server` against `https://10.0.10.83:6443`. Secrets are left out. The job is advisory (`continue-on-error`) and skips with a notice when the `mgmt-dry-run` environment secrets are absent, including on forks.
+
+The one-time setup is [ops/mgmt-dry-run/README.md](ops/mgmt-dry-run/README.md). Create the GitHub environment and its secrets by hand. Do not add this job as a required check. The `ci-dry-run` ServiceAccount can only dry-run, and its token is bound to `ci-dry-run-anchor` for at most 7 days.
+
 ## Access boundary
 
 - Spoke **platform** AppProjects (`spokeProjects`) may source only this repository.

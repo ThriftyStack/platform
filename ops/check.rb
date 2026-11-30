@@ -10,6 +10,7 @@ require 'tempfile'
 require 'net/http'
 require 'uri'
 require 'openssl'
+require 'tmpdir'
 require_relative 'stages'
 ROOT = File.expand_path('..', __dir__)
 CACHE = ENV.fetch('CHART_CACHE')
@@ -655,6 +656,39 @@ check(steps.select { |s| s['uses'] }.all? { |s| s['uses'].match?(/@[0-9a-f]{40}$
 check(steps.last['run'].include?('ruby ops/check.rb') && steps.last['run'].include?('python3 ops/verify-mesh.py --self-test'), 'CI must run the same offline contracts as operators')
 check(steps.last.dig('env', 'GITHUB_TOKEN') == '${{ github.token }}', 'Validation must fetch public GitHub metadata with the read-only job token')
 puts 'Read-only GitOps PR validation workflow: passed'
+dry_path = "#{ROOT}/.github/workflows/mgmt-dry-run.yml"
+dry = YAML.safe_load(File.read(dry_path))
+check(dry['permissions']=={'contents'=>'read'}, 'Management dry-run must have read-only repository permissions')
+check(dry['on'].keys==['pull_request'], 'Management dry-run runs only on pull_request')
+check(!File.read(dry_path).include?('pull_request_target'), 'Management dry-run must not use pull_request_target')
+check(dry.dig('concurrency','cancel-in-progress')==false, 'Do not cancel a dry-run that still holds a WARP registration')
+check(dry.dig('jobs','dry-run','continue-on-error')==true, 'Management dry-run must not block merges')
+check(dry.dig('jobs','dry-run','timeout-minutes')==10, 'Management dry-run is bounded to 10 minutes')
+check(dry.dig('jobs','dry-run','environment')=='mgmt-dry-run', 'Dry-run credentials come from the mgmt-dry-run environment')
+check(dry.dig('jobs','dry-run','runs-on')=='ubuntu-24.04', 'Management dry-run uses the hosted runner')
+check(dry.dig('jobs','dry-run','if').include?('github.repository'), 'Forks do not enter the credentialed dry-run job')
+check(dry.dig('jobs','availability','environment').nil?, 'The fork notice job must not touch the environment')
+dry_steps = dry.dig('jobs','dry-run','steps')
+check(dry_steps.select { |s| s['uses'] }.all? { |s| s['uses'].start_with?('./') || (s['uses'].match?(/@[0-9a-f]{40}$/) && s.dig('with','persist-credentials')==false) }, 'Pin dry-run actions and never persist write credentials')
+check(dry_steps.any? { |s| s['uses']=='./.github/actions/warp-join' }, 'Dry-run joins WARP with the copied warp-join action')
+dry_text = File.read(dry_path)
+check(dry_text.include?('::notice title=Management dry-run skipped::'), 'Missing dry-run secrets skip with a notice')
+check(dry_text.include?('ruby ops/mgmt-render.rb') && dry_text.include?('bash ops/mgmt-dry-run.sh'), 'Dry-run renders with the shared script and then calls kubectl')
+operator_server = YAML.safe_load(File.read("#{ROOT}/clusters/management/cluster.yaml")).dig('cluster','operatorServer')
+check(operator_server=='https://10.0.10.83:6443', 'Management operatorServer is the dry-run API')
+check(File.read("#{ROOT}/ops/mgmt-dry-run/kubeconfig.tmpl").include?(operator_server), 'Dry-run kubeconfig targets the management operatorServer')
+check(dry_text.include?('probe_host: 10.0.10.83') && dry_text.include?('probe_port: "6443"'), 'WARP probes the management API address')
+check(dry_text.include?('ops/mgmt-dry-run/kubeconfig.tmpl'), 'Dry-run kubeconfig is the template, not an inline token')
+helm_sha = File.read("#{ROOT}/.github/workflows/validate.yaml")[/HELM_ARCHIVE_SHA256: ([0-9a-f]{64})/, 1]
+check(helm_sha && dry_text.include?(helm_sha), 'Dry-run pins the same Helm archive as validation')
+check(dry_text.include?('v1.36.5'), 'Dry-run kubectl matches the management kube version')
+runner = File.read("#{ROOT}/ops/mgmt-dry-run.sh")
+check(runner.include?('kubectl diff') && runner.include?('--server-side') && runner.include?('--dry-run=server'), 'Dry-run uses server-side diff and apply')
+check(!runner.match?(/kubectl apply(?![^\n]*--dry-run=server)/), 'kubectl apply is always a dry-run')
+check(runner.include?('kind:[[:space:]]*Secret'), 'The dry-run runner refuses Secret documents')
+check(!runner.include?('kubectl delete') && !runner.include?('kubectl exec'), 'The dry-run runner has no delete or exec')
+check(File.read("#{ROOT}/ops/mgmt-render.rb").include?("'1.36.5'") && File.read("#{ROOT}/ops/mgmt-render.rb").include?('--include-crds'), 'The dry-run render uses the same kube version and CRDs as the offline contracts')
+puts 'Advisory management dry-run workflow: passed'
 ceremony = YAML.safe_load(File.read("#{ROOT}/.github/workflows/ceremony-promote.yaml"))
 workflow_options = ceremony.dig('on', 'workflow_dispatch', 'inputs', 'stage', 'options')
 check(workflow_options == Ceremony::PROMOTE_PR, 'ceremony-promote options must match Ceremony::PROMOTE_PR')
@@ -667,14 +701,17 @@ check(!validation.include?('bgp'), 'validation.yaml must not chain the bgp stage
 access = rendered.fetch('operator-access')
 sa = access.find { |o| o['kind']=='ServiceAccount' && o.dig('metadata','name')=='box-reader' }
 check(sa && sa.dig('metadata','namespace')=='operator-access' && sa['automountServiceAccountToken']==false, 'box-reader does not automount a token')
-anchor = access.find { |o| o['kind']=='Secret' }
-check(anchor && access.count { |o| o['kind']=='Secret' }==1, 'operator-access renders one Secret')
-check(anchor.dig('metadata','name')=='box-reader-anchor' && anchor.dig('metadata','namespace')=='operator-access' && anchor['type']=='Opaque', 'box-reader-anchor is an Opaque Secret')
-check(!anchor.key?('data') && !anchor.key?('stringData'), 'box-reader-anchor is empty')
+check(access.select { |o| o['kind']=='ServiceAccount' }.map { |o| o.dig('metadata','name') }.sort == %w[box-reader ci-dry-run], 'operator-access has the reader and the dry-run identity')
+anchors = access.select { |o| o['kind']=='Secret' }
+check(anchors.map { |o| o.dig('metadata','name') }.sort == %w[box-reader-anchor ci-dry-run-anchor], 'operator-access renders the box-reader and ci-dry-run anchors')
+anchors.each do |anchor|
+  check(anchor.dig('metadata','namespace')=='operator-access' && anchor['type']=='Opaque', "#{anchor.dig('metadata','name')} is an Opaque Secret")
+  check(!anchor.key?('data') && !anchor.key?('stringData'), "#{anchor.dig('metadata','name')} is empty")
+end
 check(access.none? { |o| o['kind']=='Secret' && (o['type']=='kubernetes.io/service-account-token' || (o.dig('metadata','annotations') || {}).key?('kubernetes.io/service-account.name')) }, 'no long-lived ServiceAccount token Secret')
 boxed = access.select { |o| %w[Role ClusterRole].include?(o['kind']) }.flat_map { |o| (o['rules'] || []).map { |rule| [o, rule] } }
 wildcard = ->(rule) { (rule['verbs'] || []).include?('*') || (rule['resources'] || []).include?('*') || (rule['apiGroups'] || []).include?('*') || (rule['resourceNames'] || []).include?('*') || (rule['nonResourceURLs'] || []).include?('*') }
-check(boxed.none? { |_, rule| wildcard.call(rule) }, 'box-reader rules have no wildcard verbs or resources')
+check(boxed.none? { |_, rule| wildcard.call(rule) }, 'operator-access RBAC rules have no wildcard verbs or resources')
 secret_rules = boxed.select { |_, rule| (rule['resources'] || []).any? { |resource| resource == 'secrets' || resource.start_with?('secrets/') } }
 check(secret_rules.length == 1, 'exactly one secrets rule')
 secret_role, secret_rule = secret_rules[0]
@@ -698,12 +735,18 @@ pki_resources = pki_kinds.map do |kind|
   check(crd && crd.dig('spec','names','plural'), "Missing official plural for pki.vault.upbound.io/#{kind}")
   crd.dig('spec','names','plural')
 end.sort
-pki_rules = boxed.select { |role, rule| role['kind']=='ClusterRole' && rule['apiGroups']==['pki.vault.upbound.io'] }
+pki_rules = boxed.select { |role, rule| role.dig('metadata','name')=='box-reader' && role['kind']=='ClusterRole' && rule['apiGroups']==['pki.vault.upbound.io'] }
 check(pki_rules.length == 1 && pki_rules[0][1]['verbs']==%w[get list watch] && pki_rules[0][1]['resources'].sort==pki_resources, 'box-reader reads exactly the rendered pki.vault.upbound.io kinds')
 check(pki_resources.length == 5, 'management vault-pki renders five pki.vault.upbound.io kinds')
 bindings = access.select { |o| %w[RoleBinding ClusterRoleBinding].include?(o['kind']) }
-check(bindings.length == 4 && bindings.count { |o| o['kind']=='ClusterRoleBinding' }==1, 'box-reader has one ClusterRoleBinding and three RoleBindings')
-check(bindings.all? { |o| o['subjects']==[{'kind'=>'ServiceAccount','name'=>'box-reader','namespace'=>'operator-access'}] }, 'bindings target the box-reader ServiceAccount')
+box_bindings = bindings.select { |o| o.dig('metadata','name').to_s.start_with?('box-reader') }
+check(box_bindings.length == 4 && box_bindings.count { |o| o['kind']=='ClusterRoleBinding' }==1, 'box-reader has one ClusterRoleBinding and three RoleBindings')
+check(box_bindings.all? { |o| o['subjects']==[{'kind'=>'ServiceAccount','name'=>'box-reader','namespace'=>'operator-access'}] }, 'bindings target the box-reader ServiceAccount')
+ci_bindings = bindings.select { |o| o.dig('metadata','name')=='ci-dry-run' }
+check(ci_bindings.length == 1 && ci_bindings[0]['kind']=='ClusterRoleBinding', 'ci-dry-run has one ClusterRoleBinding')
+check(ci_bindings[0]['roleRef']=={'apiGroup'=>'rbac.authorization.k8s.io','kind'=>'ClusterRole','name'=>'ci-dry-run'}, 'ci-dry-run binding points at its own ClusterRole')
+check(ci_bindings[0]['subjects']==[{'kind'=>'ServiceAccount','name'=>'ci-dry-run','namespace'=>'operator-access'}], 'ci-dry-run binding targets the ci-dry-run ServiceAccount')
+check(bindings.length == box_bindings.length + ci_bindings.length, 'every binding belongs to box-reader or ci-dry-run')
 namespace = access.find { |o| o['kind']=='Namespace' && o.dig('metadata','name')=='operator-access' }
 check(namespace && namespace.dig('metadata','labels','istio-injection')=='disabled', 'operator-access namespace disables injection')
 %w[operator-access istio-system mesh-test].each do |destination|
@@ -728,7 +771,111 @@ early = render(HELM,'template','operator-access-early',"#{ROOT}/infrastructure/c
 check(early.none? { |o| %w[istio-system mesh-test].include?(o.dig('metadata','namespace')) }, 'foundation render does not target istio-system or mesh-test before those stages')
 check(early.any? { |o| o['kind']=='ServiceAccount' && o.dig('metadata','name')=='box-reader' }, 'foundation render still installs box-reader')
 check(early.any? { |o| o['kind']=='Role' && o.dig('metadata','name')=='box-reader-renew' }, 'foundation render still allows renewal')
-puts 'box-reader offline access contract: passed'
+check(early.any? { |o| o['kind']=='ServiceAccount' && o.dig('metadata','name')=='ci-dry-run' }, 'foundation render still installs ci-dry-run')
+check(early.any? { |o| o['kind']=='ValidatingAdmissionPolicy' && o.dig('metadata','name')=='ci-dry-run-only' }, 'foundation render still denies live writes from ci-dry-run')
+ci_sa = access.find { |o| o['kind']=='ServiceAccount' && o.dig('metadata','name')=='ci-dry-run' }
+check(ci_sa && ci_sa.dig('metadata','namespace')=='operator-access' && ci_sa['automountServiceAccountToken']==false, 'ci-dry-run does not automount a token')
+pinned_plurals = {
+  ['', 'ConfigMap'] => 'configmaps',
+  ['', 'Namespace'] => 'namespaces',
+  ['', 'PersistentVolumeClaim'] => 'persistentvolumeclaims',
+  ['', 'Service'] => 'services',
+  ['', 'ServiceAccount'] => 'serviceaccounts',
+  ['admissionregistration.k8s.io', 'MutatingWebhookConfiguration'] => 'mutatingwebhookconfigurations',
+  ['admissionregistration.k8s.io', 'ValidatingAdmissionPolicy'] => 'validatingadmissionpolicies',
+  ['admissionregistration.k8s.io', 'ValidatingAdmissionPolicyBinding'] => 'validatingadmissionpolicybindings',
+  ['admissionregistration.k8s.io', 'ValidatingWebhookConfiguration'] => 'validatingwebhookconfigurations',
+  ['apiextensions.k8s.io', 'CustomResourceDefinition'] => 'customresourcedefinitions',
+  ['apps', 'DaemonSet'] => 'daemonsets',
+  ['apps', 'Deployment'] => 'deployments',
+  ['apps', 'StatefulSet'] => 'statefulsets',
+  ['batch', 'CronJob'] => 'cronjobs',
+  ['batch', 'Job'] => 'jobs',
+  ['networking.k8s.io', 'NetworkPolicy'] => 'networkpolicies',
+  ['policy', 'PodDisruptionBudget'] => 'poddisruptionbudgets',
+  ['rbac.authorization.k8s.io', 'ClusterRole'] => 'clusterroles',
+  ['rbac.authorization.k8s.io', 'ClusterRoleBinding'] => 'clusterrolebindings',
+  ['rbac.authorization.k8s.io', 'Role'] => 'roles',
+  ['rbac.authorization.k8s.io', 'RoleBinding'] => 'rolebindings',
+  ['scheduling.k8s.io', 'PriorityClass'] => 'priorityclasses',
+  # Crossplane v2.4.2 CRDs and Cilium v1.18 cilium.io/v2 CRDs. Those CRDs are
+  # not rendered by this repository, so the plural cannot come from a local schema.
+  ['pkg.crossplane.io', 'Provider'] => 'providers',
+  ['pkg.crossplane.io', 'DeploymentRuntimeConfig'] => 'deploymentruntimeconfigs',
+  ['cilium.io', 'CiliumBGPAdvertisement'] => 'ciliumbgpadvertisements',
+  ['cilium.io', 'CiliumBGPClusterConfig'] => 'ciliumbgpclusterconfigs',
+  ['cilium.io', 'CiliumBGPPeerConfig'] => 'ciliumbgppeerconfigs',
+  ['cilium.io', 'CiliumLoadBalancerIPPool'] => 'ciliumloadbalancerippools'
+}
+all_objects = rendered.values.flatten
+plural_for = lambda do |group, kind|
+  crd_plural = all_objects.select { |o| o['kind']=='CustomResourceDefinition' && o.dig('spec','group')==group && o.dig('spec','names','kind')==kind }.map { |o| o.dig('spec','names','plural') }.uniq
+  check(crd_plural.length <= 1, "conflicting CRD plural for #{group}/#{kind}")
+  schema = schemas.find { |s| s.dig('spec','group')==group && s.dig('spec','names','kind')==kind }
+  found = [crd_plural[0], schema && schema.dig('spec','names','plural'), pinned_plurals[[group, kind]]].compact.uniq
+  check(found.length == 1, "No single plural for #{group}/#{kind}: #{found.inspect}")
+  found[0]
+end
+needed = Hash.new { |groups, group| groups[group] = [] }
+rendered.each_value do |objects|
+  objects.each do |object|
+    next if object['kind']=='Secret'
+    group = object['apiVersion'].to_s.include?('/') ? object['apiVersion'].split('/')[0] : ''
+    needed[group] << plural_for.call(group, object['kind'])
+  end
+end
+needed.each_value(&:uniq!)
+check(needed.values.flatten.none? { |resource| resource == 'secrets' || resource.start_with?('secrets/') }, 'dry-run coverage excludes secrets')
+ci_role = access.find { |o| o['kind']=='ClusterRole' && o.dig('metadata','name')=='ci-dry-run' }
+ci_rules = ci_role.fetch('rules')
+check(ci_rules.length == needed.length, 'ci-dry-run has one rule per rendered API group and no extras')
+needed.each do |group, resources|
+  rule = ci_rules.find { |candidate| candidate['apiGroups']==[group] }
+  check(rule, "ci-dry-run missing #{group}")
+  check(rule['resources'].sort == resources.sort, "ci-dry-run #{group} resources #{rule['resources'].inspect} != #{resources.sort.inspect}")
+  check(rule['verbs'].sort == %w[create get patch], "ci-dry-run #{group} verbs are #{rule['verbs'].inspect}")
+  check(!rule.key?('resourceNames') && !rule.key?('nonResourceURLs'), "ci-dry-run #{group} is not narrowed or widened by names or URLs")
+end
+live = access.find { |o| o['kind']=='ValidatingAdmissionPolicy' && o.dig('metadata','name')=='ci-dry-run-only' }
+check(live && live.dig('spec','failurePolicy')=='Fail', 'ci-dry-run live-write policy fails closed')
+check(live.dig('spec','validations',0,'expression').to_s.strip == 'request.dryRun == true', 'a ci-dry-run request fails validation when request.dryRun != true')
+check(live.dig('spec','validations',0,'message').to_s.include?('request.dryRun != true'), 'the denial message names the non-dry-run case')
+check(live.dig('spec','matchConditions',0,'expression').to_s.include?("system:serviceaccount:operator-access:ci-dry-run"), 'the live-write policy applies only to the ci-dry-run ServiceAccount')
+live_rules = live.dig('spec','matchConstraints','resourceRules')
+check(live_rules.length == 1, 'the live-write policy has one match rule')
+check(live_rules[0]['operations'].sort == %w[CONNECT CREATE DELETE UPDATE], 'live writes and CONNECT are in the policy scope')
+check(live_rules[0]['resources'].sort == ['*', '*/*'], 'the policy match includes subresources; this is not an RBAC grant')
+check(live_rules[0]['apiGroups']==['*'] && live_rules[0]['apiVersions']==['*'] && live_rules[0]['scope']=='*', 'the policy match is not limited to one API or scope')
+check(live.dig('spec','matchConstraints','matchPolicy')=='Equivalent', 'equivalent API versions still hit the dry-run policy')
+live_binding = access.find { |o| o['kind']=='ValidatingAdmissionPolicyBinding' && o.dig('metadata','name')=='ci-dry-run-only' }
+check(live_binding && live_binding.dig('spec','policyName')=='ci-dry-run-only' && live_binding.dig('spec','validationActions')==['Deny'], 'non-dry-run requests from ci-dry-run are denied')
+ci_token = access.find { |o| o['kind']=='ValidatingAdmissionPolicy' && o.dig('metadata','name')=='ci-dry-run-token-binding' }
+ci_token_expression = ci_token && ci_token.dig('spec','validations',0,'expression').to_s
+check(ci_token && ci_token.dig('spec','failurePolicy')=='Fail', 'ci-dry-run token policy fails closed')
+check(ci_token_expression.include?("object.spec.boundObjectRef.kind == 'Secret'") && ci_token_expression.include?("object.spec.boundObjectRef.name == 'ci-dry-run-anchor'") && ci_token_expression.include?('604800'), 'ci-dry-run tokens must bind to the anchor and expire within 7 days')
+ci_token_match = (ci_token.dig('spec','matchConstraints','resourceRules') || []).any? { |rule| (rule['resources'] || []).include?('serviceaccounts/token') && rule['operations']==['CREATE'] }
+check(ci_token_match && ci_token.dig('spec','matchConstraints','namespaceSelector','matchLabels','kubernetes.io/metadata.name')=='operator-access', 'ci-dry-run token policy matches TokenRequests in operator-access')
+ci_token_binding = access.find { |o| o['kind']=='ValidatingAdmissionPolicyBinding' && o.dig('metadata','name')=='ci-dry-run-token-binding' }
+check(ci_token_binding && ci_token_binding.dig('spec','policyName')=='ci-dry-run-token-binding' && ci_token_binding.dig('spec','validationActions')==['Deny'], 'unbound ci-dry-run tokens are denied')
+Dir.mktmpdir do |dir|
+  _out, err, status = Open3.capture3(ENV.to_h.merge('HELM'=>HELM), 'ruby', "#{ROOT}/ops/mgmt-render.rb", dir)
+  check(status.success?, "mgmt-render failed: #{err}")
+  names = File.read("#{dir}/order.txt").split("\n").reject(&:empty?)
+  check(names.sort == rendered.keys.sort, 'mgmt-render emits every management Application the contracts render')
+  identity = ->(object) { [object['apiVersion'], object['kind'], object.dig('metadata','namespace').to_s, object.dig('metadata','name').to_s] }
+  rendered.each do |name, objects|
+    body = File.read("#{dir}/#{name}.yaml")
+    got = body.strip.empty? ? [] : documents(body)
+    check(got.none? { |object| object['kind']=='Secret' }, "#{name}: dry-run render still contains a Secret")
+    want = objects.reject { |object| object['kind']=='Secret' }
+    check(got.map(&identity).sort == want.map(&identity).sort, "#{name}: dry-run render does not match the contract render")
+  end
+  check(File.read("#{dir}/skipped.txt").include?('crossplane-authentik'), 'the crossplane directory source stays out of the dry-run render')
+  stats = File.read("#{dir}/stats.txt")
+  secret_count = rendered.values.sum { |objects| objects.count { |object| object['kind']=='Secret' } }
+  check(stats == "excluded_secrets=#{secret_count}\n", 'mgmt-render counts every excluded Secret')
+end
+puts 'box-reader and ci-dry-run offline access contract: passed'
 monitoring = rendered.fetch('monitoring')
 agent_role = monitoring.find { |o| o['kind'] == 'ClusterRole' && o.dig('metadata', 'name') == 'management-vmagent' }
 check(agent_role && agent_role.fetch('rules').none? { |rule| (rule['resources'] || []).any? { |r| ['secrets', 'nodes/proxy', '*'].include?(r) } }, 'Management metrics must not grant secrets or kubelet proxy access')

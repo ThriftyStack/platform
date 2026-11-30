@@ -1,0 +1,159 @@
+name: Management dry-run
+
+# Advisory server-side dry-run of the rendered management manifests.
+# Triggered only for pull requests. Do not switch this to the event that
+# runs the default-branch workflow with secrets against a fork checkout.
+# continue-on-error keeps a schema or admission failure from blocking the
+# merge. cancel-in-progress is false because a cancelled runner skips WARP
+# teardown and leaves a device.
+'on':
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mgmt-dry-run-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  availability:
+    name: Management dry-run notice
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Forks do not receive environment secrets
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          set -euo pipefail
+          echo "::notice title=Management dry-run skipped::Fork pull requests do not receive mgmt-dry-run secrets, so the server-side dry-run does not run."
+          echo 'Management dry-run skipped: fork pull requests do not receive environment secrets.' >> "$GITHUB_STEP_SUMMARY"
+
+  dry-run:
+    name: Management server-side dry-run (advisory)
+    needs: availability
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    environment: mgmt-dry-run
+    steps:
+      - name: Skip when mgmt-dry-run secrets are absent
+        id: gate
+        env:
+          CF_WARP_CLIENT_ID: ${{ secrets.CF_WARP_CLIENT_ID }}
+          CF_WARP_CLIENT_SECRET: ${{ secrets.CF_WARP_CLIENT_SECRET }}
+          CLOUDFLARE_TEAM_NAME: ${{ vars.CLOUDFLARE_TEAM_NAME }}
+          MGMT_DRY_RUN_TOKEN: ${{ secrets.MGMT_DRY_RUN_TOKEN }}
+          MGMT_API_CA: ${{ secrets.MGMT_API_CA }}
+        run: |
+          set -euo pipefail
+          set +x
+          missing=()
+          [ -n "${CF_WARP_CLIENT_ID}" ] || missing+=(CF_WARP_CLIENT_ID)
+          [ -n "${CF_WARP_CLIENT_SECRET}" ] || missing+=(CF_WARP_CLIENT_SECRET)
+          [ -n "${CLOUDFLARE_TEAM_NAME}" ] || missing+=(CLOUDFLARE_TEAM_NAME)
+          [ -n "${MGMT_DRY_RUN_TOKEN}" ] || missing+=(MGMT_DRY_RUN_TOKEN)
+          [ -n "${MGMT_API_CA}" ] || missing+=(MGMT_API_CA)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=Management dry-run skipped::environment mgmt-dry-run is missing ${missing[*]}. Forks never receive these secrets. Before one-time setup this job skips on purpose. See ops/mgmt-dry-run/README.md."
+            echo "Management dry-run skipped: mgmt-dry-run is missing ${missing[*]}. See ops/mgmt-dry-run/README.md." >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Set chart and tool paths
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          echo "HELM=${RUNNER_TEMP}/helm/linux-amd64/helm" >> "$GITHUB_ENV"
+          echo "MANIFESTS=${RUNNER_TEMP}/manifests" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/bin"
+
+      - name: Install checksum-pinned Helm
+        if: steps.gate.outputs.run == 'true'
+        env:
+          HELM_ARCHIVE_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$(dirname "$HELM")")"
+          curl --fail --silent --show-error --location --retry 3 https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tar.gz"
+          printf '%s  %s\n' "$HELM_ARCHIVE_SHA256" "$RUNNER_TEMP/helm.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C "$(dirname "$(dirname "$HELM")")"
+
+      - name: Install checksum-pinned kubectl
+        if: steps.gate.outputs.run == 'true'
+        env:
+          KUBECTL_SHA256: 33bc88a24c3b09cf55bfd59e6ca977881b61fc3f25ab65bc80c65b430248648e
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.k8s.io/release/v1.36.5/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/kubectl"
+          printf '%s  %s\n' "$KUBECTL_SHA256" "$RUNNER_TEMP/kubectl" | sha256sum --check
+          install -m 0755 "$RUNNER_TEMP/kubectl" "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Render management manifests
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          ruby ops/mgmt-render.rb "$MANIFESTS"
+
+      - name: Join the home network
+        id: warp
+        if: steps.gate.outputs.run == 'true'
+        uses: ./.github/actions/warp-join
+        with:
+          organization: ${{ vars.CLOUDFLARE_TEAM_NAME }}
+          client_id: ${{ secrets.CF_WARP_CLIENT_ID }}
+          client_secret: ${{ secrets.CF_WARP_CLIENT_SECRET }}
+          probe_host: 10.0.10.83
+          probe_port: "6443"
+
+      - name: Write the ci-dry-run kubeconfig
+        if: steps.gate.outputs.run == 'true'
+        env:
+          MGMT_API_CA: ${{ secrets.MGMT_API_CA }}
+          MGMT_DRY_RUN_TOKEN: ${{ secrets.MGMT_DRY_RUN_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          dir="${RUNNER_TEMP}/mgmt-dry-run"
+          mkdir -p "$dir"
+          printf '%s' "$MGMT_API_CA" > "$dir/ca.crt"
+          printf '%s' "$MGMT_DRY_RUN_TOKEN" > "$dir/token"
+          chmod 600 "$dir/ca.crt" "$dir/token"
+          if ! grep -q 'BEGIN CERTIFICATE' "$dir/ca.crt"; then
+            echo "::error::MGMT_API_CA must be the management API CA PEM"
+            exit 1
+          fi
+          if grep -q 'BEGIN ' "$dir/token"; then
+            echo "::error::MGMT_DRY_RUN_TOKEN must be the ServiceAccount token"
+            exit 1
+          fi
+          sed "s#@DIR@#${dir}#g" ops/mgmt-dry-run/kubeconfig.tmpl > "$dir/config"
+          chmod 600 "$dir/config"
+          echo "KUBECONFIG=${dir}/config" >> "$GITHUB_ENV"
+
+      - name: Diff and server-side dry-run
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          bash ops/mgmt-dry-run.sh "$MANIFESTS" "$RUNNER_TEMP/dry-run-summary.md"
+
+      - name: Leave WARP
+        if: always() && steps.warp.outcome != 'skipped'
+        run: |
+          set +e
+          sudo rm -f /var/lib/cloudflare-warp/mdm.xml
+          if command -v warp-cli >/dev/null 2>&1; then
+            sudo warp-cli --accept-tos registration delete
+            sudo systemctl stop warp-svc
+          fi

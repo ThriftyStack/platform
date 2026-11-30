@@ -1,5 +1,5 @@
 ---
 apiVersion: v2
 name: thrifty-operator-access
-description: Read-only management access for the ops box
+description: Ops-box read access and the CI dry-run identity
 version: 1.0.0

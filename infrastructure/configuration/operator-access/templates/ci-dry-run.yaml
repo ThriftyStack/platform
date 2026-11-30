@@ -1,0 +1,196 @@
+# CI identity for the advisory management dry-run. It is not a reader for humans
+# and it cannot renew itself. Tokens are minted by an admin, bound to
+# ci-dry-run-anchor, and capped at 7 days (604800s). Deleting the anchor
+# revokes them. The ServiceAccount has no token-create permission, unlike
+# box-reader, because nothing in CI can rotate the GitHub secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-dry-run
+  namespace: operator-access
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-dry-run-anchor
+  namespace: operator-access
+type: Opaque
+---
+# Server-side dry-run is authorized as the write it simulates.
+# get: kubectl diff reads the live object by name.
+# create: dry-run POST when the object is not in the cluster yet.
+# patch: server-side apply (application/apply-patch) with dryRun=All.
+# list, watch, update, and delete are not required for that path.
+# Secrets, exec, token requests, and wildcards are not granted.
+# ci-dry-run-only is what rejects the same verbs when request.dryRun != true.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ci-dry-run
+rules:
+  # Core objects rendered by the management charts. Secrets are not in this list.
+  - apiGroups: [""]
+    resources: [configmaps, namespaces, persistentvolumeclaims, serviceaccounts, services]
+    verbs: [get, create, patch]
+  # Webhooks rendered by cert-manager, external-secrets, and istiod, plus the
+  # admission policies in operator-access and vault-provider.
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingadmissionpolicies, validatingadmissionpolicybindings, validatingwebhookconfigurations]
+    verbs: [get, create, patch]
+  # CRDs rendered by cert-manager, external-secrets, istio-base, and longhorn.
+  # Dry-running a CRD object uses this resource, not the CRD's own plural.
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, create, patch]
+  # DaemonSets, Deployments, and StatefulSets from the workload charts.
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments, statefulsets]
+    verbs: [get, create, patch]
+  # Authentik backup CronJob and chart install Jobs.
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [get, create, patch]
+  # Certificate and Issuer instances. Their CRDs are covered above.
+  - apiGroups: [cert-manager.io]
+    resources: [certificates, issuers]
+    verbs: [get, create, patch]
+  # BGP and LoadBalancer pool instances. The CRDs are installed with Cilium,
+  # not by this repository. Plurals are the cilium.io/v2 names
+  # (Cilium v1.18 CRDs: ciliumbgpadvertisements, ciliumbgpclusterconfigs,
+  # ciliumbgppeerconfigs, ciliumloadbalancerippools).
+  - apiGroups: [cilium.io]
+    resources: [ciliumbgpadvertisements, ciliumbgpclusterconfigs, ciliumbgppeerconfigs, ciliumloadbalancerippools]
+    verbs: [get, create, patch]
+  # ExternalSecret and SecretStore instances rendered for Authentik.
+  - apiGroups: [external-secrets.io]
+    resources: [externalsecrets, secretstores]
+    verbs: [get, create, patch]
+  # Vault Kubernetes auth backend objects rendered by vault-pki.
+  - apiGroups: [kubernetes.vault.upbound.io]
+    resources: [authbackendconfigs, authbackendroles]
+    verbs: [get, create, patch]
+  # NetworkPolicies from authentik, longhorn, monitoring, and vault.
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, create, patch]
+  # Crossplane Provider and DeploymentRuntimeConfig. Plurals are from the
+  # Crossplane v2.4.2 CRDs (providers, deploymentruntimeconfigs).
+  - apiGroups: [pkg.crossplane.io]
+    resources: [deploymentruntimeconfigs, providers]
+    verbs: [get, create, patch]
+  # Vault PKI objects rendered by vault-pki. Plurals come from the locked
+  # provider-vault v4.0.2 schemas.
+  - apiGroups: [pki.vault.upbound.io]
+    resources: [secretbackendintermediatecertrequests, secretbackendintermediatesetsigneds, secretbackendroles, secretbackendrootcerts, secretbackendrootsignintermediates]
+    verbs: [get, create, patch]
+  # PodDisruptionBudgets rendered beside the platform controllers.
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create, patch]
+  # RBAC rendered by the charts, including this chart's own roles.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterrolebindings, clusterroles, rolebindings, roles]
+    verbs: [get, create, patch]
+  # Longhorn PriorityClass.
+  - apiGroups: [scheduling.k8s.io]
+    resources: [priorityclasses]
+    verbs: [get, create, patch]
+  # STRICT PeerAuthentication in mesh-test.
+  - apiGroups: [security.istio.io]
+    resources: [peerauthentications]
+    verbs: [get, create, patch]
+  # Vault ProviderConfig rendered by vault-pki.
+  - apiGroups: [vault.upbound.io]
+    resources: [providerconfigs]
+    verbs: [get, create, patch]
+  # Vault mounts and policies rendered by vault-pki.
+  - apiGroups: [vault.vault.upbound.io]
+    resources: [mounts, policies]
+    verbs: [get, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ci-dry-run
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ci-dry-run
+subjects:
+  - kind: ServiceAccount
+    name: ci-dry-run
+    namespace: operator-access
+---
+# Match constraints are not a grant. resources "*" does not include
+# subresources, so "*/*" is listed too: a CONNECT to pods/exec or an UPDATE
+# of a status subresource has to hit this policy. RBAC above is the grant,
+# and it has neither wildcard nor those subresources. matchConditions skip
+# every other caller. ValidatingAdmissionPolicy is GA in Kubernetes 1.30;
+# management is v1.36.5.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-dry-run-only
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-ci-dry-run
+      expression: "request.userInfo.username == 'system:serviceaccount:operator-access:ci-dry-run'"
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+        resources: ["*", "*/*"]
+        scope: "*"
+  validations:
+    - expression: "request.dryRun == true"
+      message: "ci-dry-run is limited to dry-run requests (request.dryRun != true is denied)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-dry-run-only
+spec:
+  policyName: ci-dry-run-only
+  validationActions: [Deny]
+---
+# 604800 seconds is 7 days. box-reader is 24h because the ops box renews it.
+# This identity cannot create tokens, so the cap is the longest lifetime we
+# will put in a GitHub environment secret and still revoke by deleting the anchor.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-dry-run-token-binding
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: operator-access
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+  validations:
+    - expression: >-
+        request.name != 'ci-dry-run' || (
+          has(object.spec.boundObjectRef) &&
+          object.spec.boundObjectRef.kind == 'Secret' &&
+          object.spec.boundObjectRef.apiVersion == 'v1' &&
+          object.spec.boundObjectRef.name == 'ci-dry-run-anchor' &&
+          has(object.spec.expirationSeconds) &&
+          object.spec.expirationSeconds > 0 &&
+          object.spec.expirationSeconds <= 604800)
+      message: ci-dry-run tokens must bind to ci-dry-run-anchor and expire within 7 days.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-dry-run-token-binding
+spec:
+  policyName: ci-dry-run-token-binding
+  validationActions: [Deny]
