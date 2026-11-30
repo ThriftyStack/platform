@@ -1,0 +1,121 @@
+# Copied from ThriftyStack/terraform .github/actions/warp-join.
+# This repo is public and that action is in a private repository, so the
+# workflow cannot reference it. Enrollment is the same gha-warp Access
+# service token and MDM file. The Terraform copy always probes Vault at
+# 10.20.10.7. Here that probe runs only when vault_probe_host is set.
+name: Join Cloudflare WARP
+description: Enroll the runner in WARP with a service token and wait for a route.
+
+inputs:
+  organization:
+    description: Zero Trust team name (the <team> in <team>.cloudflareaccess.com).
+    required: true
+  client_id:
+    description: Access service token client ID, from the CF_WARP_CLIENT_ID secret.
+    required: true
+  client_secret:
+    description: Access service token client secret, from the CF_WARP_CLIENT_SECRET secret.
+    required: true
+  warp_version:
+    description: >-
+      Client version to install. Pinned so an upstream release lands as a
+      reviewed diff rather than silently under CI.
+    required: false
+    default: "2026.8.2115.0"
+  warp_sha256:
+    description: SHA-256 of the pinned Ubuntu noble amd64 package.
+    required: false
+    default: 0209107860c3c6851a9ab8fd03690121a3dea3199b084f8197620072c671cd68
+  probe_host:
+    description: >-
+      Address to wait for before returning. An address, never a name — a
+      failing probe must not be ambiguous between "no route" and "no DNS".
+    required: true
+  probe_port:
+    description: TCP port to probe on probe_host.
+    required: true
+  vault_probe_host:
+    description: Optional second address to wait for. Empty skips the probe.
+    required: false
+    default: ""
+  vault_probe_port:
+    description: TCP port to probe on vault_probe_host.
+    required: false
+    default: "8200"
+
+runs:
+  using: composite
+  steps:
+    - name: Write the enrollment file
+      shell: bash
+      env:
+        ORGANIZATION: ${{ inputs.organization }}
+        CLIENT_ID: ${{ inputs.client_id }}
+        CLIENT_SECRET: ${{ inputs.client_secret }}
+      run: |
+        set -euo pipefail
+        set +x
+        for v in ORGANIZATION CLIENT_ID CLIENT_SECRET; do
+          [ -n "${!v}" ] || { echo "::error::$v is empty — check the CLOUDFLARE_TEAM_NAME variable and CF_WARP_CLIENT_* secrets"; exit 1; }
+        done
+        sudo install -d -m 0755 /var/lib/cloudflare-warp
+        sudo install -m 0600 /dev/stdin /var/lib/cloudflare-warp/mdm.xml <<EOF
+        <dict>
+          <key>organization</key><string>${ORGANIZATION}</string>
+          <key>auth_client_id</key><string>${CLIENT_ID}</string>
+          <key>auth_client_secret</key><string>${CLIENT_SECRET}</string>
+          <key>service_mode</key><string>warp</string>
+          <key>auto_connect</key><integer>1</integer>
+          <key>onboarding</key><false/>
+        </dict>
+        EOF
+
+    # Installed after the MDM file so the daemon enrolls on its first start.
+    - name: Install the WARP client
+      shell: bash
+      env:
+        WARP_VERSION: ${{ inputs.warp_version }}
+        WARP_SHA256: ${{ inputs.warp_sha256 }}
+      run: |
+        set -euo pipefail
+        work="$(mktemp -d)"
+        trap 'rm -rf "$work"' EXIT
+        deb="cloudflare-warp_${WARP_VERSION}_amd64.deb"
+        curl --fail-with-body --retry 4 --retry-all-errors \
+          --connect-timeout 10 --max-time 120 -sSLo "$work/$deb" \
+          "https://pkg.cloudflareclient.com/pool/noble/main/c/cloudflare-warp/$deb"
+        printf '%s  %s\n' "$WARP_SHA256" "$work/$deb" | sha256sum -c -
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$work/$deb"
+
+    # Registration is not the same as the tunnel routes being reachable.
+    - name: Wait for the probe
+      shell: bash
+      env:
+        PROBE_HOST: ${{ inputs.probe_host }}
+        PROBE_PORT: ${{ inputs.probe_port }}
+        VAULT_PROBE_HOST: ${{ inputs.vault_probe_host }}
+        VAULT_PROBE_PORT: ${{ inputs.vault_probe_port }}
+      run: |
+        set -uo pipefail
+        targets=("$PROBE_HOST/$PROBE_PORT")
+        if [ -n "$VAULT_PROBE_HOST" ]; then
+          targets+=("$VAULT_PROBE_HOST/$VAULT_PROBE_PORT")
+        fi
+        for target in "${targets[@]}"; do
+          reached=false
+          for _ in $(seq 60); do
+            if timeout 2 bash -c "exec 3<>/dev/tcp/$target" 2>/dev/null; then
+              reached=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$reached" != true ]; then
+            warp-cli --accept-tos status || true
+            warp-cli --accept-tos registration show || true
+            echo "::error::no route to ${target/\//:} 120s after enrolling in WARP"
+            exit 1
+          fi
+        done
+        warp-cli --accept-tos status

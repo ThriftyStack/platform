@@ -53,6 +53,8 @@ kubectl --kubeconfig ~/.kube/config-mgmt create token box-reader \
   --bound-object-name=box-reader-anchor
 ```
 
+The CI dry-run identity is separate. Do not copy this token into GitHub. See [ops/mgmt-dry-run/README.md](../../mgmt-dry-run/README.md).
+
 Export the API CA to the box the same way. Do not commit the certificate.
 
 ```bash
